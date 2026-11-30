@@ -10,6 +10,7 @@ A lightweight Bash script for running badblocks destructive testing on hard disk
 - **Real-time Output**: All badblocks output is displayed in the terminal as it happens
 - **RAM-Based Logging**: All intermediate logs stored in `/run` to avoid SD card wear
 - **Timing Information**: Start time, end time, and elapsed time are displayed
+- **Graceful Interruption**: `Ctrl-C` stops badblocks, marks partial results as `TERMINATED`, and still creates an archive
 - **Archive Generation**: Automatic timestamped `.tar.gz` archive with all results
 - **Locking Mechanism**: Prevents concurrent test sessions
 - **Pre-flight Checks**: Checks privileges, dependencies, device type and some signs of devices being in use
@@ -54,6 +55,19 @@ sudo chmod +x /usr/local/bin/hdd-test.sh
 sudo apt-get install e2fsprogs tmux  # Debian/Ubuntu
 sudo yum install e2fsprogs tmux      # RHEL/CentOS
 ```
+
+## Development Tests
+
+The test scripts mock badblocks, so they do not need real drives:
+
+```bash
+bash tests/parallel.sh
+bash tests/termination.sh
+```
+
+`tests/termination.sh` simulates a long-running test, sends SIGINT, and checks
+that the partial logs, `TERMINATED` markers, and archive are all produced
+correctly.
 
 ## Usage
 
@@ -142,8 +156,21 @@ Each drive test displays output like:
 [sda] badblocks progress
 [sdb] badblocks progress
 [sda] End Time: YYYY-MM-DD HH:MM:SS; Badblocks Exit Code: 0
+[sda] Result: PASS
 [sda] Elapsed: 3600 seconds
 ```
+
+### Interrupting a Test
+
+Attach to the tmux session and press `Ctrl-C`. The script will:
+
+1. Terminate the running badblocks processes
+2. Append a `TEST TERMINATED` report to `session.log`
+3. Write `termination.txt` with the signal and termination time
+4. Mark each drive result as `TERMINATED` instead of `PASS` or `FAIL`
+5. Archive the partial logs (the archive is still created)
+
+The worker exits with status `130` when interrupted. Partial results are useful for checking the log format and archive contents, but they cannot prove drive health.
 
 ## Results Interpretation
 
@@ -151,8 +178,9 @@ Each drive test displays output like:
 
 - **0**: Badblocks exited successfully; inspect its output for reported bad blocks.
 - **Non-zero**: Badblocks encountered an error or was interrupted.
+- **130**: The test session was interrupted (partial results were archived).
 
-The detailed badblocks output is saved and archived for review.
+Per-drive results are reported as `PASS`, `FAIL`, or `TERMINATED`. A `TERMINATED` drive was stopped before its test completed, so its health is unknown. The detailed badblocks output is saved and archived for review.
 
 ## Logging and Archiving
 
@@ -168,6 +196,7 @@ All intermediate logs are stored in `/run/hdd-test/`:
 ├── session.log               # Complete session output
 ├── badblocks-sda.txt         # Badblocks output for sda
 ├── badblocks-sdb.txt         # Badblocks output for sdb
+├── termination.txt           # Signal and time (only if interrupted)
 └── ...
 ```
 
@@ -198,6 +227,7 @@ start-epoch.txt
 session.log
 badblocks-sda.txt
 badblocks-sdb.txt
+termination.txt   # included only when the test was interrupted
 ```
 
 ## tmux Session Management
@@ -443,6 +473,11 @@ The script uses a file lock at `/run/hdd-test.lock` to prevent concurrent execut
 - Prevents duplicate test sessions
 
 ## Version History
+
+- **2.1** (2026-11-30): Graceful interruption
+  - `Ctrl-C` terminates badblocks and archives partial results
+  - Termination marker (`termination.txt`) and `TERMINATED` results
+  - Worker exits with status 130 when interrupted
 
 - **2.0** (2026-11-20): Simplified version
   - Badblocks only (no SMART monitoring)

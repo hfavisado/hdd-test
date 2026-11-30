@@ -1,3 +1,20 @@
+# Changelog - Version 2.1 (2026-11-30)
+
+## Graceful Interruption
+
+- `Ctrl-C` (SIGINT), SIGTERM, and SIGHUP now stop badblocks cleanly instead of
+  killing the worker without results
+- Partial badblocks output is flushed and retained for every drive
+- `session.log` receives a `TEST TERMINATED` section and `session.info` records
+  the termination signal and time
+- A `termination.txt` file is added to the archive when the session is
+  interrupted
+- Per-drive output now includes a `Result: PASS|FAIL|TERMINATED` line
+- The archive is still created after interruption, and the worker exits with
+  status `130`
+- Added `tests/termination.sh` to verify interruption, markers, and archive
+  contents
+
 # Changelog - Version 2.0 (2026-11-20)
 
 Historical note: multi-drive testing now runs in parallel; see README.md for current behavior.

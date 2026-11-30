@@ -6,12 +6,13 @@ set -o pipefail
 # HDD Destructive Testing Script (Simplified)
 # ============================================================================
 
-readonly SCRIPT_VERSION="2.0"
+readonly SCRIPT_VERSION="2.1"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly WORK_DIR="/run/hdd-test"
 readonly LOCK_FILE="/run/hdd-test.lock"
 readonly SESSION_NAME="hdd-test"
+readonly TERMINATION_FILE="$WORK_DIR/termination.txt"
 
 # Configuration
 ARCHIVE_OUTPUT=""
@@ -36,6 +37,10 @@ log_info() { log "INFO" "$@"; }
 log_warn() { log "WARN" "$@"; }
 log_error() { log "ERROR" "$@"; }
 log_debug() { [[ -n "$DEBUG" ]] && log "DEBUG" "$@"; }
+
+is_terminated() {
+    [[ -f "$TERMINATION_FILE" ]]
+}
 
 die() {
     log_error "$@"
@@ -321,6 +326,9 @@ init_work_dir() {
     if ! mkdir -p "$WORK_DIR"; then
         die "Failed to create work directory $WORK_DIR"
     fi
+
+    # Never carry a termination marker over from a previous session.
+    rm -f "$TERMINATION_FILE"
     
     local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     echo "$timestamp" > "$WORK_DIR/start-time.txt" || die "Failed to write start time"
@@ -348,18 +356,22 @@ run_badblocks() {
     start_time=$(date '+%Y-%m-%d %H:%M:%S')
     start_epoch=$(date '+%s')
     echo "[$drive] Testing /dev/$drive; Start Time: $start_time"
-    badblocks -wsv -b 4096 -c 1024 "/dev/$drive" 2>&1 |
-        tee "$output_file" |
-        awk -v RS='\r' -v drive="$drive" '{
+    # Ignore SIGINT in each pipeline stage. On Ctrl-C the trap handler
+    # terminates badblocks with SIGTERM, which lets tee and awk flush the
+    # partial output before the pipeline closes.
+    (trap '' INT; badblocks -wsv -b 4096 -c 1024 "/dev/$drive") 2>&1 |
+        (trap '' INT; tee "$output_file") |
+        (trap '' INT; awk -v RS='\r' -v drive="$drive" '{
             count = split($0, lines, "\n")
             for (i = 1; i <= count; i++)
                 if (lines[i] != "") printf "[%s] %s\n", drive, lines[i]
             fflush()
-        }'
+        }')
     exit_codes=("${PIPESTATUS[@]}")
     end_time=$(date '+%Y-%m-%d %H:%M:%S')
     end_epoch=$(date '+%s')
     echo "[$drive] End Time: $end_time; Badblocks Exit Code: ${exit_codes[0]}"
+    echo "[$drive] Result: $(evaluate_drive_results "${exit_codes[0]}")"
     printf '[%s] Elapsed: %s seconds\n' "$drive" "$((end_epoch - start_epoch))"
     if (( exit_codes[1] != 0 || exit_codes[2] != 0 )); then
         log_error "[$drive] Failed to record or display output"
@@ -374,12 +386,108 @@ run_badblocks() {
 
 evaluate_drive_results() {
     local exit_code=$1
-    
-    if [[ $exit_code -eq 0 ]]; then
+
+    if is_terminated; then
+        echo "TERMINATED"
+    elif [[ $exit_code -eq 0 ]]; then
         echo "PASS"
     else
         echo "FAIL"
     fi
+}
+
+# ============================================================================
+# INTERRUPTION HANDLING
+# ============================================================================
+
+# Find descendant PIDs. pgrep is preferred; GNU ps is the fallback.
+list_child_pids() {
+    local parent="$1"
+
+    if command -v pgrep &>/dev/null; then
+        pgrep -P "$parent" 2>/dev/null
+    else
+        ps -o pid= --ppid "$parent" 2>/dev/null
+    fi
+}
+
+is_badblocks_process() {
+    local pid="$1" comm command word
+
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null)
+    [[ "${comm##*/}" == badblocks ]] && return 0
+
+    # Scripts (and test doubles) show up as their interpreter in comm, so also
+    # check for an executable word whose basename is exactly "badblocks".
+    command=$(ps -o command= -p "$pid" 2>/dev/null)
+    for word in $command; do
+        [[ "${word##*/}" == badblocks ]] && return 0
+    done
+    return 1
+}
+
+# Terminate only badblocks descendants, leaving the logging pipeline alive so
+# the partial output can still be written to the session log.
+terminate_badblocks_descendants() {
+    local parent="$1" signal="$2" child
+
+    for child in $(list_child_pids "$parent"); do
+        [[ -n "$child" ]] || continue
+        if is_badblocks_process "$child"; then
+            kill -"$signal" "$child" 2>/dev/null || true
+        fi
+        terminate_badblocks_descendants "$child" "$signal"
+    done
+}
+
+mark_terminated() {
+    local signal="$1" timestamp
+    timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    # Claim the marker atomically; only the first signal handler writes the
+    # termination report.
+    if ! (set -o noclobber; printf 'Status: TERMINATED\nSignal: SIG%s\nTerminated: %s\n' \
+        "$signal" "$timestamp" > "$TERMINATION_FILE") 2>/dev/null; then
+        return 1
+    fi
+
+    # Append directly as well: the session log must contain the termination
+    # marker even if the display pipeline is disrupted.
+    {
+        echo ""
+        echo "================================================================================"
+        echo "TEST TERMINATED"
+        echo "Signal: SIG$signal"
+        echo "Terminated: $timestamp"
+        echo "Partial results will be archived."
+        echo "================================================================================"
+    } >> "$WORK_DIR/session.log"
+
+    {
+        echo ""
+        echo "Status: TERMINATED"
+        echo "Signal: SIG$signal"
+        echo "Terminated: $timestamp"
+    } >> "$WORK_DIR/session.info"
+}
+
+on_signal() {
+    local signal="$1"
+
+    if [[ -n "${TERMINATION_HANDLED:-}" ]]; then
+        log_warn "Still waiting for badblocks to stop; forcing termination (SIG$signal)"
+        terminate_badblocks_descendants "$BASHPID" KILL
+        return 0
+    fi
+    TERMINATION_HANDLED=1
+
+    if ! mark_terminated "$signal"; then
+        # Another process in the pipeline already started the shutdown.
+        return 0
+    fi
+
+    log_warn "Received SIG$signal - stopping badblocks; partial results will be archived"
+    terminate_badblocks_descendants "$BASHPID" TERM
 }
 
 # ============================================================================
@@ -397,6 +505,9 @@ create_archive() {
     local archive_name="hdd-test-$timestamp.tar.gz"
     local drive
     local -a archive_files=(session.info start-time.txt start-epoch.txt session.log)
+    if is_terminated; then
+        archive_files+=(termination.txt)
+    fi
     for drive in "${DRIVES[@]}"; do
         archive_files+=("badblocks-$drive.txt")
     done
@@ -458,12 +569,20 @@ run_tests() {
     local -a pids=()
     start_time=$(<"$WORK_DIR/start-time.txt")
     start_epoch=$(<"$WORK_DIR/start-epoch.txt")
+
+    trap 'on_signal INT' INT
+    trap 'on_signal TERM' TERM
+    trap 'on_signal HUP' HUP
     
     log_info "Starting HDD testing for drives: ${DRIVES[*]}"
     log_info "Start Time: $start_time"
     echo ""
     
     for drive in "${DRIVES[@]}"; do
+        if is_terminated; then
+            log_warn "[$drive] Not started: test session terminated"
+            continue
+        fi
         run_badblocks "$drive" &
         pids+=("$!")
     done
@@ -475,17 +594,29 @@ run_tests() {
     end_epoch=$(date '+%s')
     
     echo "================================================================================"
-    echo "Testing Complete"
-    echo "Start Time: $start_time"
-    echo "End Time: $end_time"
-    echo "Elapsed: $((end_epoch - start_epoch)) seconds"
-    echo "================================================================================"
-    
-    if (( status != 0 )); then
-        log_error "One or more tests or output streams failed"
+    if is_terminated; then
+        echo "Testing Terminated (partial results)"
+        echo "Start Time: $start_time"
+        echo "End Time: $end_time"
+        echo "Elapsed: $((end_epoch - start_epoch)) seconds"
+        echo "Status: TERMINATED"
+        echo "================================================================================"
+        log_warn "Test terminated before completion; partial results will be archived"
+        status=130
     else
-        log_info "All tests completed"
+        echo "Testing Complete"
+        echo "Start Time: $start_time"
+        echo "End Time: $end_time"
+        echo "Elapsed: $((end_epoch - start_epoch)) seconds"
+        echo "================================================================================"
+        if (( status != 0 )); then
+            log_error "One or more tests or output streams failed"
+        else
+            log_info "All tests completed"
+        fi
     fi
+
+    trap - INT TERM HUP
     return "$status"
 }
 
@@ -632,10 +763,27 @@ _internal_run_tests() {
     DRIVES=("$@")
     exec {lock_fd}>"$LOCK_FILE" || die "Cannot open lock file"
     flock "$lock_fd" || die "Cannot acquire test lock"
+
+    trap 'on_signal INT' INT
+    trap 'on_signal TERM' TERM
+    trap 'on_signal HUP' HUP
+
     local -a test_status
-    run_tests 2>&1 | tee "$WORK_DIR/session.log"
+    # The tee side ignores terminal signals so it can finish writing the last
+    # lines of partial output after Ctrl-C. Use append mode because the signal
+    # handler also appends its termination marker directly to this file.
+    : > "$WORK_DIR/session.log"
+    run_tests 2>&1 | (trap '' INT TERM HUP; exec tee -a "$WORK_DIR/session.log")
     test_status=("${PIPESTATUS[@]}")
-    create_archive || return 1
+
+    # Keep handling signals during archive creation so an interrupt cannot
+    # leave the partial results stranded in RAM.
+    create_archive || { trap - INT TERM HUP; return 1; }
+    trap - INT TERM HUP
+
+    if is_terminated; then
+        return 130
+    fi
     (( test_status[0] == 0 && test_status[1] == 0 ))
 }
 

@@ -94,13 +94,14 @@ Reason: Test aborted due to critical temperature
 - Could indicate cooling issue
 - Retest with better cooling conditions
 
-### INCOMPLETE Result (Termination)
+### TERMINATED Result (Manual Interruption)
 ```
 Drive: /dev/sda
-Status: INCOMPLETE
-Reason: Badblocks was terminated
+Status: TERMINATED
+Reason: Badblocks was interrupted by SIGINT
 ```
-- Test was manually stopped or interrupted
+- Test was manually stopped with `Ctrl-C` or received SIGTERM/SIGHUP
+- Partial logs and `termination.txt` are still archived
 - Retest to completion for full validation
 - Drive status is unknown until full test completes
 

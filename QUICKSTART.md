@@ -123,17 +123,20 @@ sudo ./hdd-test.sh --attach
 sudo ls -lh /run/hdd-test/badblocks-sda.txt
 ```
 
-### Need to Stop a Test (Not Recommended)
+### Need to Stop a Test
 ```bash
-# If you must stop:
 # 1. Attach to session:
 sudo ./hdd-test.sh --attach
 
-# 2. Send termination signal:
-# Press Ctrl+C (will terminate the test)
-
-# Interruption can prevent the archive from being created.
+# 2. Press Ctrl+C
+# badblocks is stopped, the session is marked TERMINATED,
+# and the partial logs are still archived.
 ```
+
+The archive then contains `termination.txt` and `session.log` with a
+`TEST TERMINATED` section. Partial results are useful for validating the
+output format, but they do not prove drive health. The worker exits with
+status `130`.
 
 ### Want to Keep Testing System Running
 ```bash
@@ -168,6 +171,9 @@ Badblocks provides an exit code at the end of testing:
 
 - **0**: Badblocks exited successfully; inspect its output for bad blocks.
 - **Non-zero**: Badblocks failed or was interrupted.
+- **130**: The session was interrupted with `Ctrl-C`; partial results were archived.
+
+Per-drive results are reported as `PASS`, `FAIL`, or `TERMINATED`.
 
 The detailed output file shows exactly what errors occurred, if any.
 
