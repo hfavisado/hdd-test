@@ -1,0 +1,5 @@
+.DS_Store
+._*
+
+# Generated test archives
+hdd-test-*.tar.gz
